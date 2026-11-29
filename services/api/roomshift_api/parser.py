@@ -22,11 +22,12 @@ from typing import Callable
 
 import cv2
 import numpy as np
-from shapely.geometry import Polygon
+from shapely.geometry import Point, Polygon
+from . import curved_walls, plan_symbols
 from .room_labels import read_room_names
 
 PARSER_NAME = "opencv-rectilinear-fallback"
-PARSER_VERSION = "0.1.0"
+PARSER_VERSION = "0.2.0"
 
 DEFAULT_WALL_HEIGHT = 2.7
 DEFAULT_WALL_THICKNESS = 0.12
@@ -35,6 +36,10 @@ WINDOW_BOTTOM = 0.9
 WINDOW_HEIGHT = 1.2
 MIN_WALL_M = 0.3
 DOOR_RANGE_M = (0.6, 1.6)
+PASSAGE_MAX_M = 3.5  # a wider break in a wall line is two walls, not an opening in one
+FLANK_M = 0.5  # wall needed either side of a gap before its symbols are read
+SINGLE_LEAF_MAX_M = 1.35
+SYMBOL_DOOR_M = (0.5, 2.6)  # gaps where a swing symbol is looked for (single and double leaves)
 MIN_WINDOW_M = 0.3
 MIN_ROOM_M2 = 1.0
 
@@ -59,6 +64,11 @@ class ParserOptions:
     pier_split: bool = True  # short solid wall piers inside a gap separate adjacent doors/windows
     soft_gap_ink: bool = True  # read faint glazing lines in gaps with a softer threshold than Otsu
     thin_line_removal: bool = True  # morphological opening that drops text, arcs and glazing lines
+    door_styles: bool = True  # read door symbols: swing arcs (also over a threshold line), double, sliding, folding, open passages
+    stairs: bool = True  # staircases drawn as evenly spaced tread lines become stair objects
+    curved_walls: bool = True  # thick strokes bending along a circular arc become runs of short straight walls
+    fixtures: bool = True  # furniture and fixture symbols (beds, sofas, tables, wardrobes, toilets, basins, baths, showers, cooktops)
+    dense_walls: bool = False  # (off: helps walls, hurts rooms on CubiCasa5K) walls drawn as outlines filled with ticks or patterns: bands of dense ink
 
     @classmethod
     def ablations(cls) -> dict[str, "ParserOptions"]:
@@ -84,6 +94,7 @@ class WallLine:
     a1: float
     thick: float
     openings: list = field(default_factory=list)  # (type, g0, g1, filled) in px along the axis
+    meta: dict = field(default_factory=dict)  # (g0, g1) -> what the door symbol said: style, hinge, side
     joined: int = 0  # endpoints snapped to a perpendicular wall (0-2)
 
 
@@ -142,9 +153,10 @@ def _classify_gap(gap_m: float, filled: float) -> str | None:
     return None
 
 
-def _pier_split(band_ink: np.ndarray, band_thick: np.ndarray, start: float, T: float, mpp: float):
+def _pier_split(band_ink: np.ndarray, band_thick: np.ndarray, start: float, T: float, mpp: float, decide=None):
     """Split a gap at short solid wall piers (thick ink across the band) and classify each part.
-    Returns [(kind, g0, g1, filled)] in absolute px, or None if any part is ambiguous or no pier exists."""
+    Returns [(kind, g0, g1, filled)] in absolute px, or None if any part is ambiguous or no pier exists.
+    `decide(g0, g1, filled)` classifies a part from its symbols; by default only its fill is used."""
     solid = band_thick.any(axis=0) if band_thick.size else np.zeros(0, bool)
     min_pier = max(2, int(T / 2))
     runs, i = [], 0
@@ -168,7 +180,7 @@ def _pier_split(band_ink: np.ndarray, band_thick: np.ndarray, start: float, T: f
     for i, j in parts:
         sub = band_ink[:, i:j] > 0
         filled = float(sub.any(axis=0).mean()) if sub.size else 0.0
-        kind = _classify_gap((j - i) * mpp, filled)
+        kind = decide(start + i, start + j, filled) if decide else _classify_gap((j - i) * mpp, filled)
         if kind is None:
             return None
         if kind != "tiny":
@@ -177,7 +189,8 @@ def _pier_split(band_ink: np.ndarray, band_thick: np.ndarray, start: float, T: f
 
 
 def _merge_lines(bands: list[Band], ink: np.ndarray, T: float, mpp: float, warnings: list[str],
-                 detect_openings: bool = True, thick_mask: np.ndarray | None = None) -> list[WallLine]:
+                 detect_openings: bool = True, thick_mask: np.ndarray | None = None,
+                 door_styles: bool = False, icons: np.ndarray | None = None) -> list[WallLine]:
     lines: list[WallLine] = []
     bands = sorted(bands, key=lambda b: b.pos)
     clusters: list[list[Band]] = []
@@ -188,6 +201,8 @@ def _merge_lines(bands: list[Band], ink: np.ndarray, T: float, mpp: float, warni
             clusters.append([b])
     ink_t = ink if bands and bands[0].orient == "h" else ink.T
     thick_t = None if thick_mask is None else (thick_mask if bands and bands[0].orient == "h" else thick_mask.T)
+    thin_t = (ink_t > 0) & ~(thick_t > 0) if door_styles and thick_t is not None else None
+    icons_t = None if icons is None else (icons if bands and bands[0].orient == "h" else icons.T)
     for cl in clusters:
         cl.sort(key=lambda b: b.a0)
         pos = float(np.average([b.pos for b in cl], weights=[b.a1 - b.a0 for b in cl]))
@@ -206,9 +221,57 @@ def _merge_lines(bands: list[Band], ink: np.ndarray, T: float, mpp: float, warni
                 lines.append(cur)
                 cur = WallLine(b.orient, pos, b.a0, b.a1, thick)
                 continue
-            kind = _classify_gap(gap_m, filled)
-            if kind is None and thick_t is not None:
-                parts = _pier_split(band, thick_t[r0:r1, int(cur.a1):int(b.a0)] > 0, int(cur.a1), T, mpp)
+
+            # Symbols only count between real stretches of wall. Short pieces either side of a gap are
+            # often hatching ticks, furniture edges or dimension lines, and bridging them invents walls.
+            flanked = min(cur.a1 - cur.a0, b.a1 - b.a0) * mpp >= FLANK_M
+
+            def decide(g0, g1, fill, line=cur):
+                """What a gap is, from its drawn symbol first and how filled it is second."""
+                span = (g1 - g0) * mpp
+                kind = _classify_gap(span, fill)
+                if icons_t is not None and kind != "tiny" and span >= MIN_WINDOW_M:
+                    # The learned model's door and window marks settle gaps the drawn lines leave unclear.
+                    band = icons_t[max(0, r0 - int(T)):r1 + int(T), int(g0):int(g1)]
+                    votes = np.bincount(band.ravel(), minlength=3)[1:3] / max(1, band.size)
+                    # A door mark covers the swing beside the wall: look a door's width either side for it.
+                    swing = icons_t[max(0, r0 - int(0.9 / mpp)):r1 + int(0.9 / mpp), int(g0):int(g1)]
+                    votes[1] = max(votes[1], 2.5 * float((swing == 2).mean()) if swing.size else 0.0)
+                    if votes.max() >= 0.25:
+                        if votes[1] >= votes[0] and DOOR_RANGE_M[0] <= span <= SYMBOL_DOOR_M[1]:
+                            symbol = (plan_symbols.door_symbol(thin_t, pos, g0, g1, T, single=span <= SINGLE_LEAF_MAX_M)
+                                      if thin_t is not None else None)
+                            line.meta[(g0, g1)] = symbol or {"style": "hinged" if span <= SINGLE_LEAF_MAX_M else "double"}
+                            return "door"
+                        if votes[0] > votes[1]:
+                            return "window"
+                if thin_t is None or kind == "tiny" or not flanked:
+                    return kind
+                symbol = (plan_symbols.door_symbol(thin_t, pos, g0, g1, T, single=span <= SINGLE_LEAF_MAX_M)
+                          if SYMBOL_DOOR_M[0] <= span <= SYMBOL_DOOR_M[1] else None)
+                if symbol:  # a swing arc makes it a door, whatever is drawn across the threshold
+                    line.meta[(g0, g1)] = symbol
+                    return "door"
+                if kind == "window" and plan_symbols.sliding_leaves(ink_t[r0:r1, int(g0):int(g1)] > 0):
+                    line.meta[(g0, g1)] = {"style": "sliding"}
+                    return "door"
+                if fill <= 0.2 and DOOR_RANGE_M[0] <= span <= PASSAGE_MAX_M:
+                    side = plan_symbols.folding_leaves(thin_t, pos, g0, g1, T)
+                    line.meta[(g0, g1)] = {"style": "folding", "side": side} if side else {"style": "passage"}
+                    return "door"
+                return kind
+
+            # With symbols in play, a wall pier inside the break separates two openings before the break
+            # as a whole is read (two doors either side of a partition end are not one double door).
+            parts = (_pier_split(band, thick_t[r0:r1, int(cur.a1):int(b.a0)] > 0, int(cur.a1), T, mpp, decide)
+                     if thin_t is not None else None)
+            if parts is not None:
+                cur.openings.extend(parts)
+                cur.a1 = b.a1
+                continue
+            kind = decide(cur.a1, b.a0, filled)
+            if kind is None and thick_t is not None and thin_t is None:
+                parts = _pier_split(band, thick_t[r0:r1, int(cur.a1):int(b.a0)] > 0, int(cur.a1), T, mpp, decide)
                 if parts is not None:
                     cur.openings.extend(parts)
                     cur.a1 = b.a1
@@ -224,6 +287,68 @@ def _merge_lines(bands: list[Band], ink: np.ndarray, T: float, mpp: float, warni
             cur.a1 = b.a1
         lines.append(cur)
     return lines
+
+
+def _split_crossings(lines: list[WallLine], perpendicular: list[WallLine], T: float) -> list[WallLine]:
+    """A corridor crossing a wall line leaves a door-sized break in it, with the corridor's own walls
+    at both ends of the break. That is two walls, not an opening: cut the line there."""
+    def meets(line, at):
+        return any(abs(p.pos - at) <= T and p.a0 - T <= line.pos <= p.a1 + T for p in perpendicular)
+
+    out = []
+    for line in lines:
+        pieces = [line]
+        for opening in sorted(line.openings, key=lambda o: o[1]):
+            _, g0, g1, _ = opening
+            if line.meta.get((g0, g1), {}).get("style") != "passage" or not (meets(line, g0) and meets(line, g1)):
+                continue
+            last = pieces.pop()
+            for a0, a1 in ((last.a0, g0), (g1, last.a1)):
+                part = WallLine(line.orient, line.pos, a0, a1, line.thick)
+                part.openings = [o for o in last.openings if a0 <= o[1] and o[2] <= a1 and o is not opening]
+                part.meta = {k: v for k, v in last.meta.items() if a0 <= k[0] and k[1] <= a1}
+                pieces.append(part)
+        out.extend(pieces)
+    return out
+
+
+def _end_doors(lines: list[WallLine], perpendicular: list[WallLine], thin: np.ndarray, thick: np.ndarray,
+               T: float, mpp: float) -> None:
+    """A door hung at the very end of a wall: the wall stops a door's width short of the wall it would
+    meet (a short stub of wall may stand beyond the door), and a swing arc fills the break. The wall is
+    taken to that wall, with the door in it. `thin` and `thick` are oriented so the walls run along columns."""
+    for line in lines:
+        length = (line.a1 - line.a0) * mpp
+        if length < 0.8 * FLANK_M:
+            continue  # very short pieces are as often furniture edges or hatching as walls
+        for end, sign in (("a1", 1), ("a0", -1)):
+            e = getattr(line, end)
+            # A short stub carries a door only when its other end stands on a wall, as a partition stub does.
+            far = line.a0 if end == "a1" else line.a1
+            if length < 2 * FLANK_M and not any(abs(p.pos - far) <= T and p.a0 - T <= line.pos <= p.a1 + T for p in perpendicular):
+                continue
+            reach = [p for p in perpendicular if p.a0 - T <= line.pos <= p.a1 + T and (p.a1 - p.a0) * mpp >= 2 * FLANK_M
+                     and 0.5 / mpp <= sign * (p.pos - e) - T / 2 <= 2.0 / mpp]
+            if not reach:
+                continue
+            target = min(reach, key=lambda p: abs(p.pos - e))
+            lo, hi = sorted((int(round(e)), int(round(target.pos - sign * T / 2))))
+            rows = slice(max(0, int(line.pos - T / 4)), int(line.pos + T / 4) + 1)
+            solid = thick[rows, lo:hi].any(axis=0)
+            # The break is the stretch with no wall in it; what stands beyond it is the stub.
+            edges = np.flatnonzero(np.diff(np.concatenate([[1], solid.astype(int), [1]])))
+            spans = [(a, b) for a, b in zip(edges[::2], edges[1::2])]
+            if not spans:
+                continue
+            a, b = max(spans, key=lambda span: span[1] - span[0])
+            g0, g1 = float(lo + a), float(lo + b)
+            if not 0.5 / mpp <= g1 - g0 <= SINGLE_LEAF_MAX_M / mpp or any(o[1] < g1 and g0 < o[2] for o in line.openings):
+                continue
+            symbol = plan_symbols.door_symbol(thin, line.pos, g0, g1, T)
+            if symbol:
+                line.openings.append(("door", g0, g1, 0.0))
+                line.meta[(g0, g1)] = symbol
+                setattr(line, end, target.pos)
 
 
 def _snap(lines: list[WallLine], perpendicular: list[WallLine], T: float) -> None:
@@ -292,6 +417,29 @@ def _fill_outline_walls(ink: np.ndarray, mpp: float) -> np.ndarray:
     fill_h = cv2.morphologyEx(cv2.bitwise_and(across_h, cv2.bitwise_not(ink)), cv2.MORPH_OPEN, np.ones((1, long_k), np.uint8))
     fill_v = cv2.morphologyEx(cv2.bitwise_and(across_v, cv2.bitwise_not(ink)), cv2.MORPH_OPEN, np.ones((long_k, 1), np.uint8))
     return cv2.bitwise_or(ink, cv2.bitwise_or(fill_h, fill_v))
+
+
+def _dense_walls(ink: np.ndarray, mpp: float, line: float) -> np.ndarray | None:
+    """Walls drawn as two outlines with ticks, stripes or a pattern between them, as a solid mask.
+
+    Over a window about a thin wall wide, such a band is mostly ink, while lettering, furniture outlines and
+    dimension lines are mostly paper. Only straight runs at least 0.6 m long are kept. `line` is the pen
+    width in pixels; None when nothing wall-like is found.
+    """
+    window = max(3, int(round(0.1 / mpp))) | 1
+    if window <= 2 * line:
+        return None  # the drawing is too coarse for its strokes to be outlines of thicker walls
+    density = cv2.blur((ink > 0).astype(np.float32), (window, window))
+    dense = ((density >= 0.4) * 255).astype(np.uint8)
+    # Close the gaps between ticks and outlines, then keep only long straight runs: walls, not symbols.
+    dense = cv2.morphologyEx(dense, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    run = max(3, int(round(0.6 / mpp)))
+    bands = cv2.bitwise_or(cv2.morphologyEx(dense, cv2.MORPH_OPEN, np.ones((1, run), np.uint8)),
+                           cv2.morphologyEx(dense, cv2.MORPH_OPEN, np.ones((run, 1), np.uint8)))
+    if not bands.any():
+        return None
+    # The density window spreads each band by half its width; trim that back to the inked part.
+    return cv2.bitwise_and(cv2.dilate(bands, np.ones((3, 3), np.uint8)), cv2.dilate(ink, np.ones((window, window), np.uint8)))
 
 
 def _hatch_fill(gray: np.ndarray, ink: np.ndarray, mpp: float) -> np.ndarray | None:
@@ -632,6 +780,215 @@ def door_swing(ln: WallLine, g0: float, g1: float, ink: np.ndarray, thick_mask: 
     return f"Swing: hinge at the {hinge}, opens to the {'left' if left else 'right'} side of the wall."
 
 
+LEARNED_MODEL = "CubiCasa5K multi-task network (model_best_val_loss_var)"
+LEARNED_LICENSE = "CC-BY-NC-4.0"
+# Learned model classes (services/reconstruction/plan_model_worker.py: ROOMS, ICONS).
+LEARNED_WALL = 2
+LEARNED_ROOM_TYPES = {1: "outdoor", 3: "kitchen", 4: "living", 5: "bedroom", 6: "bath", 7: "hall", 9: "storage", 10: "garage"}
+LEARNED_FIXTURES = {3: "cabinet", 5: "toilet", 6: "sink", 9: "bathtub"}
+
+
+def _learned_walls(ink: np.ndarray, prior: dict, mpp: float) -> np.ndarray | None:
+    """Wall regions the learned model sees, kept only where the drawing has lines: a solid mask to trace."""
+    walls = (prior["rooms"] == LEARNED_WALL).astype(np.uint8) * 255
+    if not walls.any():
+        return None
+    reach = max(3, int(round(0.1 / mpp))) | 1
+    walls = cv2.bitwise_and(walls, cv2.dilate(ink, np.ones((reach, reach), np.uint8)))
+    walls = cv2.morphologyEx(walls, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    return walls if (walls > 0).sum() > 0.002 * walls.size else None
+
+
+def _learned_rooms(classes: np.ndarray, lines: list, shape, T: float, mpp: float, extra) -> list:
+    """Room footprints from the learned room classes, split by the traced walls, offset to wall centrelines
+    like `_rooms`. Each room-class region (not wall, outdoor, railing or background) is one room."""
+    h, w = shape
+    walls = np.zeros((h, w), np.uint8)
+    for ln in lines:
+        lo, hi = ln.pos - T / 2, ln.pos + T / 2
+        a0, a1 = min(ln.a0, ln.a1) - T / 2, max(ln.a0, ln.a1) + T / 2
+        x0, x1, y0, y1 = (a0, a1, lo, hi) if ln.orient == "h" else (lo, hi, a0, a1)
+        cv2.rectangle(walls, (int(round(x0)), int(round(y0))), (int(math.ceil(x1)) - 1, int(math.ceil(y1)) - 1), 255, -1)
+    for p0, p1 in extra:
+        cv2.line(walls, tuple(int(round(v)) for v in p0), tuple(int(round(v)) for v in p1), 255, max(1, int(math.ceil(T))) + 1)
+    inside = np.isin(classes, list(LEARNED_ROOM_TYPES) + [11]) & (classes != 1)
+    free = (inside & (walls == 0) & (classes != LEARNED_WALL)).astype(np.uint8)
+    free = cv2.morphologyEx(free, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(free, connectivity=4)
+    # Rooms lie within the building: regions the model labels outside the traced walls are terraces or paper.
+    from shapely.geometry import MultiPoint
+    ends = [((ln.a0, ln.pos) if ln.orient == "h" else (ln.pos, ln.a0)) for ln in lines] + \
+           [((ln.a1, ln.pos) if ln.orient == "h" else (ln.pos, ln.a1)) for ln in lines]
+    building = MultiPoint(ends).convex_hull if len(ends) >= 3 else None
+    polys = []
+    for i in range(1, count):
+        if stats[i, cv2.CC_STAT_AREA] * mpp * mpp < MIN_ROOM_M2:
+            continue
+        if building is not None and building.area > 0:
+            ys, xs = np.nonzero(labels == i)
+            region = MultiPoint(np.column_stack([xs, ys])[:: max(1, len(xs) // 400)]).convex_hull
+            if region.area > 0 and region.intersection(building).area < 0.6 * region.area:
+                continue
+        contours, _ = cv2.findContours((labels == i).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        c = max(contours, key=cv2.contourArea)
+        c = cv2.approxPolyDP(c, max(1.0, T / 2), True).reshape(-1, 2).astype(float) + 0.5
+        if len(c) < 3:
+            continue
+        poly = Polygon(c).buffer(T / 2 + 0.5, join_style=2, mitre_limit=10).simplify(max(0.5, T / 4))
+        if poly.geom_type != "Polygon" or not poly.is_valid or poly.area <= 0:
+            continue
+        coords = list(poly.exterior.coords)[:-1]
+        polys.append(([[round(px * mpp, 4), round(py * mpp, 4)] for px, py in coords], coords))
+    return polys
+
+
+def _learned_openings(lines: list, icons: np.ndarray, T: float, mpp: float) -> None:
+    """Windows and doors the learned model marks along a wall where no gap was drawn as one (its wall mask runs
+    straight through glazing), added as openings of that wall line."""
+    for line in lines:
+        view = icons if line.orient == "h" else icons.T
+        rows = slice(max(0, int(line.pos - T)), int(line.pos + T) + 1)
+        a0, a1 = int(max(0, line.a0)), int(min(view.shape[1], line.a1))
+        if a1 - a0 < 3:
+            continue
+        band = view[rows, a0:a1]
+        for code, kind, shortest in ((1, "window", MIN_WINDOW_M), (2, "door", DOOR_RANGE_M[0])):
+            marked = (band == code).mean(axis=0) >= 0.3
+            edges = np.flatnonzero(np.diff(np.concatenate([[0], marked.astype(int), [0]])))
+            for g0, g1 in zip(edges[::2] + a0, edges[1::2] + a0):
+                width = (g1 - g0) * mpp
+                if width < shortest or (kind == "door" and width > SYMBOL_DOOR_M[1]) or width > 4.0:
+                    continue
+                if any(o[1] < g1 + T and g0 - T < o[2] for o in line.openings):
+                    continue  # a gap already read here
+                if g0 - line.a0 < T or line.a1 - g1 < T:
+                    continue  # an opening needs wall either side
+                line.openings.append((kind, float(g0), float(g1), 1.0 if kind == "window" else 0.0))
+                line.meta[(float(g0), float(g1))] = {"style": "hinged"} if kind == "door" else {}
+        line.openings.sort(key=lambda o: o[1])
+    # Door marks cover the leaf's swing beside the wall, not the wall itself: give each one to the nearest wall
+    # line it touches and take the stretch of that line it spans as the opening.
+    count, labels, stats, _ = cv2.connectedComponentsWithStats((icons == 2).astype(np.uint8))
+    for i in range(1, count):
+        x, y, bw, bh, area = stats[i]
+        if area * mpp * mpp < 0.1:
+            continue
+        best = None
+        for line in lines:
+            if line.orient == "h":
+                near, span = min(abs(line.pos - y), abs(line.pos - (y + bh))), (x, x + bw)
+                inside = y - T <= line.pos <= y + bh + T
+            else:
+                near, span = min(abs(line.pos - x), abs(line.pos - (x + bw))), (y, y + bh)
+                inside = x - T <= line.pos <= x + bw + T
+            if inside and line.a0 - T <= (span[0] + span[1]) / 2 <= line.a1 + T and (best is None or near < best[0]):
+                best = (near, line, span)
+        if best is None:
+            continue
+        _, line, (g0, g1) = best
+        g0, g1 = float(max(g0, line.a0 + T / 2)), float(min(g1, line.a1 - T / 2))
+        width = (g1 - g0) * mpp
+        if not DOOR_RANGE_M[0] <= width <= SYMBOL_DOOR_M[1] or any(o[1] < g1 and g0 < o[2] for o in line.openings):
+            continue
+        line.openings.append(("door", g0, g1, 0.0))
+        line.meta[(g0, g1)] = {"style": "hinged" if width <= SINGLE_LEAF_MAX_M else "double"}
+        line.openings.sort(key=lambda o: o[1])
+
+
+def _learned_room_types(rooms: list[dict], classes: np.ndarray, mpp: float) -> None:
+    """Rooms without a type take the learned model's majority room class inside them."""
+    for room in rooms:
+        if room.get("type") not in (None, "other"):
+            continue
+        mask = np.zeros(classes.shape, np.uint8)
+        cv2.fillPoly(mask, [np.round(np.asarray(room["polygon"]) / mpp).astype(np.int32)], 1)
+        votes = np.bincount(classes[mask > 0], minlength=12)
+        votes[[0, LEARNED_WALL, 8, 11]] = 0  # background, wall, railing, undefined say nothing about use
+        if votes.sum() and votes.max() >= 0.4 * max(1, int((mask > 0).sum())) and int(votes.argmax()) in LEARNED_ROOM_TYPES:
+            room["type"] = LEARNED_ROOM_TYPES[int(votes.argmax())]
+            room["provenance"]["notes"].append(f"Room use read by the learned plan model ({room['type']}).")
+
+
+def _learned_fixtures(icons: np.ndarray, mpp: float) -> list[dict]:
+    """Closets, toilets, sinks and baths the learned model marks, as fixture candidates."""
+    found = []
+    for code, kind in LEARNED_FIXTURES.items():
+        count, labels, stats, _ = cv2.connectedComponentsWithStats((icons == code).astype(np.uint8))
+        for i in range(1, count):
+            if stats[i, cv2.CC_STAT_AREA] * mpp * mpp < 0.04:
+                continue
+            ys, xs = np.nonzero(labels == i)
+            box = cv2.boxPoints(cv2.minAreaRect(np.column_stack([xs, ys]).astype(np.float32)))
+            found.append({"kind": kind, "corners": box, "evidence": "the learned plan model marks it as one"})
+    return found
+
+
+# What a room's fixtures say it is used for, when its name does not.
+FIXTURE_ROOMS = {"toilet": "bath", "bathtub": "bath", "shower": "bath", "stove": "kitchen", "bed": "bedroom", "sofa": "living"}
+
+
+def _fixture_objects(line_ink: np.ndarray, mpp: float, rooms: list[dict], walls: list[dict], taken: list[dict], prov,
+                     found: list[dict] | None = None) -> list[dict]:
+    """Furniture and fixture symbols as Scene objects, each turned with its back to the nearest wall."""
+    from shapely.geometry import LineString
+    from shapely.geometry import Point as ShapelyPoint
+    from shapely.ops import unary_union
+    shapes = [(room, Polygon(room["polygon"])) for room in rooms]
+    building = unary_union([shape for _, shape in shapes]).buffer(0.3)
+    lines = [LineString([w["start"], w["end"]]) for w in walls]
+    blocked = [Polygon(_corners(o)) for o in taken]
+    out = []
+    # Number on from objects already found (a second pass adds the learned model's fixtures).
+    counts: dict[str, int] = {}
+    for o in taken:
+        counts[o["name"].split()[0]] = counts.get(o["name"].split()[0], 0) + 1
+    for fixture in plan_symbols.find_fixtures(line_ink, mpp) if found is None else found:
+        corners = fixture["corners"] * mpp
+        centre = corners.mean(axis=0)
+        point = ShapelyPoint(*centre)
+        if not building.contains(point) or any(b.contains(point) for b in blocked):
+            continue  # outside the building (a legend or key), or part of a staircase
+        kind = fixture["kind"]
+        category, component, height = plan_symbols.FIXTURE_KINDS[kind]
+        if kind == "table":
+            # Free-standing: its long side runs along its own x axis.
+            k = max(range(4), key=lambda k: np.linalg.norm(corners[(k + 1) % 4] - corners[k]))
+        else:
+            # The side nearest a wall is its back (the headboard, the sofa back, the cistern, the wardrobe's back).
+            k = min(range(4), key=lambda k: min((ln.distance(ShapelyPoint(*((corners[k] + corners[(k + 1) % 4]) / 2)))
+                                                  for ln in lines), default=1e9))
+        a, b = corners[k], corners[(k + 1) % 4]
+        u = (a + b) / 2 - centre
+        u = u / (np.linalg.norm(u) or 1.0)
+        width = float(np.linalg.norm(b - a))
+        depth = float(np.linalg.norm(corners[(k + 2) % 4] - b))
+        name = kind.title()
+        counts[name] = counts.get(name, 0) + 1
+        owner = next((room for room, shape in shapes if shape.contains(point)), None)
+        if owner is not None and FIXTURE_ROOMS.get(kind) and owner.get("type") in (None, "other"):
+            owner["type"] = FIXTURE_ROOMS[kind]
+            owner["provenance"]["notes"].append(f"Room use taken from its {kind} symbol.")
+        out.append({
+            "id": f"{kind}-{counts[name]}", "name": f"{name} {counts[name]}", "category": category, "componentId": component,
+            "position": [round(float(centre[0]), 4), 0.0, round(float(centre[1]), 4)],
+            # Local -z (the back) points towards the wall: three.js maps local -z to (-sin, -cos) in (x, z).
+            "rotationY": round(float(math.atan2(-u[0], -u[1])), 6),
+            "dimensions": [round(width, 4), height, round(depth, 4)],
+            "provenance": prov("evidence", {"dimensions": "inferred"},
+                               [f"Plan symbol read as a {kind}: {fixture['evidence']}.",
+                                f"Footprint measured from the symbol; height assumed ({height} m)."],
+                               [_factor("Symbol match", 0.8, f"The drawing shows {fixture['evidence']}.")]),
+        })
+    return out
+
+
+def _corners(o: dict) -> list[list[float]]:
+    w, _, d = o["dimensions"]
+    c, s = math.cos(o["rotationY"]), math.sin(o["rotationY"])
+    return [[o["position"][0] + x * c + z * s, o["position"][2] - x * s + z * c]
+            for x, z in ((-w / 2, -d / 2), (w / 2, -d / 2), (w / 2, d / 2), (-w / 2, d / 2))]
+
+
 def completeness_warnings(walls: list[dict], openings: list[dict], rooms: list[dict]) -> list[str]:
     """Structural checks on the result (metres): wall ends that meet nothing and rooms with no door."""
     def seg_dist(p, a, b):
@@ -724,14 +1081,18 @@ def _wall_factors(ln: WallLine, thick_mask: np.ndarray, T: float) -> list[dict]:
 
 
 def _opening_factors(kind: str, ln: WallLine, g0: float, g1: float, filled: float,
-                     ink: np.ndarray, thick_mask: np.ndarray, T: float, mpp: float) -> list[dict]:
+                     ink: np.ndarray, thick_mask: np.ndarray, T: float, mpp: float, style: str | None = None) -> list[dict]:
     width_m = (g1 - g0) * mpp
     if kind == "door":
+        typical, limits = {"double": ((1.2, 1.8), (1.0, 2.6)), "sliding": ((1.2, 2.4), (0.7, PASSAGE_MAX_M)),
+                           "folding": ((0.7, 1.8), (0.6, PASSAGE_MAX_M)), "passage": ((0.7, 2.0), (0.6, PASSAGE_MAX_M)),
+                           }.get(style, ((0.7, 1.0), DOOR_RANGE_M))
         factors = [
             _factor("Gap clarity", 1 - 2.5 * filled,
                     f"The gap is {1 - filled:.0%} empty (a door needs at least 80%)."),
-            _factor("Width", _span_typicality(width_m, (0.7, 1.0), DOOR_RANGE_M),
-                    f"{width_m:.2f} m {'is a typical door width' if 0.7 <= width_m <= 1.0 else 'is an unusual door width; check the calibration'} (typical 0.70–1.00 m)."),
+            _factor("Width", _span_typicality(width_m, typical, limits),
+                    f"{width_m:.2f} m {'is a typical width' if typical[0] <= width_m <= typical[1] else 'is an unusual width; check the calibration'} "
+                    f"for this kind of door (typical {typical[0]:.2f}–{typical[1]:.2f} m)."),
         ]
         # A door swing arc or leaf is thin linework beside the gap, on either side of the wall.
         thin = (ink > 0) & ~(thick_mask > 0)
@@ -776,32 +1137,94 @@ def parse_blueprint(
     wall_thickness: float | None = None,
     progress: Callable[[float], None] = lambda p: None,
     options: ParserOptions | None = None,
+    prior: dict | None = None,
+    wall_finder: str = "auto",
 ) -> dict:
-    """Return {rooms, walls, openings, objects, warnings, defaults}. Raises ParseError."""
+    """Return {rooms, walls, openings, objects, warnings, defaults}. Raises ParseError.
+
+    `prior`: maps from the learned plan model ({"rooms", "icons", "wall"}, same size as `gray`), if it ran.
+    `wall_finder`: "rules" ignores the prior, "learned" always uses it for walls, "auto" keeps the drawing-rules
+    result unless its rooms cover too little of the building, as happens on cluttered scans (the model helps
+    there and hurts clean, rotated or blurred drawings)."""
     opts = options or ParserOptions()
     notes: list[str] = []
+    if prior is not None and (wall_finder == "rules" or prior["rooms"].shape != gray.shape):
+        prior = None
     if opts.normalize:
         gray, notes = normalize_drawing(gray)
+    if prior is not None:
+        # The model read the drawing as it is; straightening would move it off its maps.
+        try:
+            learned = _parse(gray, meters_per_pixel, wall_height, wall_thickness, progress, opts, prior, "learned")
+        except ParseError:
+            learned = None
+        if wall_finder == "auto":
+            try:
+                rules = _parse_rules(gray, meters_per_pixel, wall_height, wall_thickness, progress, opts, notes, names=False)
+            except ParseError:
+                rules = None
+            if learned is None and rules is None:
+                raise ParseError("No straight walls were found, with or without the learned plan model.")
+            if rules is not None and (learned is None or _room_cover(rules) >= AUTO_COVER):
+                rules["warnings"].append("The learned plan model ran, but the drawing's own walls gave the better rooms.")
+                read_room_names(gray, rules, meters_per_pixel)  # (read only for the result that is kept)
+                result = rules
+            else:
+                result = learned
+        elif learned is None:
+            raise ParseError("The learned plan model found no walls to trace. Try the drawing rules wall finder.")
+        else:
+            result = learned
+        if result is learned:
+            read_room_names(gray, result, meters_per_pixel)
+            result["warnings"][:0] = notes
+        return result
+    return _parse_rules(gray, meters_per_pixel, wall_height, wall_thickness, progress, opts, notes)
+
+
+AUTO_COVER = 0.6  # share of the building the drawing-rules rooms must cover to be kept
+
+
+def _room_cover(result: dict) -> float:
+    """Share of the building (the hull of its walls) that a result's rooms cover. The drawing rules cover
+    nearly all of a clean plan; on a cluttered scan stray strokes leave rooms open and the share drops."""
+    from shapely.geometry import MultiPoint
+    from shapely.ops import unary_union
+    points = [p for w in result["walls"] for p in (w["start"], w["end"])]
+    if len(points) < 3 or not result["rooms"]:
+        return 0.0
+    building = MultiPoint(points).convex_hull
+    rooms = unary_union([Polygon(r["polygon"]).buffer(0) for r in result["rooms"]])
+    return float(rooms.intersection(building).area / building.area) if building.area else 0.0
+
+
+def _parse_rules(gray: np.ndarray, meters_per_pixel: float, wall_height, wall_thickness, progress, opts: ParserOptions,
+                 notes: list[str] | None = None, names: bool = True) -> dict:
+    """The drawing-rules path: straighten a slightly rotated drawing, parse, map back, read room names."""
+    notes = notes or []
     if opts.deskew:
         angle = skew_angle(gray)
         if angle is not None:
             rotated, Minv = _rotate(gray, angle)
             result = _parse(rotated, meters_per_pixel, wall_height, wall_thickness, progress, opts)
             _map_result(result, Minv, meters_per_pixel)
-            read_room_names(gray, result, meters_per_pixel)
+            if names:
+                read_room_names(gray, result, meters_per_pixel)
             result["warnings"][:0] = notes
             result["warnings"].append(
                 f"The drawing is rotated by about {angle:.1f}°. It was straightened before parsing and the walls "
                 "were mapped back to the original image.")
             return result
     result = _parse(gray, meters_per_pixel, wall_height, wall_thickness, progress, opts)
-    read_room_names(gray, result, meters_per_pixel)
+    if names:
+        read_room_names(gray, result, meters_per_pixel)
     result["warnings"][:0] = notes
     return result
 
 
 def _parse(gray: np.ndarray, meters_per_pixel: float, wall_height: float | None, wall_thickness: float | None,
-           progress: Callable[[float], None], opts: ParserOptions) -> dict:
+           progress: Callable[[float], None], opts: ParserOptions, prior: dict | None = None,
+           wall_finder: str = "auto") -> dict:
     mpp = meters_per_pixel
     h_img, w_img = gray.shape
     warnings: list[str] = [
@@ -828,7 +1251,15 @@ def _parse(gray: np.ndarray, meters_per_pixel: float, wall_height: float | None,
     T = estimate_thickness_px(ink)
     wall_ink = ink
     hatched = None
-    if opts.hatch_walls and noise_sigma(gray) < NOISY_SIGMA:
+    learned = None
+    if prior is not None and wall_finder == "learned":
+        learned = _learned_walls(ink, prior, mpp)
+        if learned is not None:
+            wall_ink = learned
+            T = estimate_thickness_px(wall_ink)
+            warnings.append(f"Walls were located with the learned plan model ({LEARNED_MODEL}, {LEARNED_LICENSE}, "
+                            "non-commercial use only) and traced from the drawn lines inside them.")
+    if learned is None and opts.hatch_walls and noise_sigma(gray) < NOISY_SIGMA:
         hatched = _hatch_fill(gray, ink, mpp)
         if hatched is not None and estimate_thickness_px(hatched) > T:
             wall_ink = hatched
@@ -836,7 +1267,7 @@ def _parse(gray: np.ndarray, meters_per_pixel: float, wall_height: float | None,
             warnings.append("Walls are drawn with hatching; the hatched bands were filled to find wall centerlines.")
         else:
             hatched = None
-    if (hatched is None and opts.outline_walls and math.isfinite(0.35 / mpp)
+    if (learned is None and hatched is None and opts.outline_walls and math.isfinite(0.35 / mpp)
             and 0.35 / mpp < max(h_img, w_img) / 4):
         # Accept the fill only when it clearly changes the drawing: much more ink and much thicker strokes.
         # Solid-wall plans gain little (only window glazing bands), so they are left untouched.
@@ -847,11 +1278,27 @@ def _parse(gray: np.ndarray, meters_per_pixel: float, wall_height: float | None,
             T = estimate_thickness_px(wall_ink)
             warnings.append("Walls appear to be drawn as double outlines; the space between parallel strokes was "
                             "filled to find wall centerlines.")
+    dense = None
+    if (wall_ink is ink and learned is None and opts.dense_walls and math.isfinite(0.1 / mpp) and T * mpp < 0.06
+            and 0.1 / mpp < max(h_img, w_img) / 8):
+        # No solid wall strokes and no plain double lines: the walls may be outlines filled with ticks.
+        dense = _dense_walls(ink, mpp, T)
+        if dense is not None and estimate_thickness_px(dense) * mpp >= 0.06 and (dense > 0).sum() >= 0.1 * (ink > 0).sum():
+            wall_ink = dense
+            T = estimate_thickness_px(wall_ink)
+            warnings.append("Walls are drawn as outlines filled with ticks or a pattern; dense bands of linework "
+                            "were taken as walls.")
+        else:
+            dense = None
     if T < 2:
         raise ParseError("Could not find solid wall strokes (lines are at most 1 px thick). Use a drawing where walls are drawn as thick solid lines.")
-    k = (max(3, int(round(T * 0.6))) | 1) if opts.thin_line_removal else 1  # odd kernels avoid a 1 px anchor shift
+    k = (max(3, int(round(T * 0.6))) | 1) if opts.thin_line_removal else 1
+    if learned is not None:
+        # The learned mask holds walls only, thin partitions included: keep anything wall-thick (from 5 cm).
+        k = max(3, int(round(0.05 / mpp))) | 1  # odd kernels avoid a 1 px anchor shift
     # An elliptical kernel removes thin linework at any angle, so diagonal wall strokes survive.
     thick = cv2.morphologyEx(wall_ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    solid = thick  # the heavy strokes alone, before thin partitions are added (symbols keep their thin edges)
     min_wall_px = MIN_WALL_M / mpp
     if not math.isfinite(min_wall_px) or min_wall_px > max(h_img, w_img):
         raise ParseError("The calibrated image is smaller than the minimum 0.3 m wall length. Check the calibration distance.")
@@ -859,7 +1306,8 @@ def _parse(gray: np.ndarray, meters_per_pixel: float, wall_height: float | None,
     horiz = cv2.morphologyEx(thick, cv2.MORPH_OPEN, np.ones((1, L), np.uint8))
     vert = cv2.morphologyEx(thick, cv2.MORPH_OPEN, np.ones((L, 1), np.uint8))
     min_band = k
-    if opts.thin_walls and opts.thin_line_removal:
+    if opts.thin_walls and opts.thin_line_removal and dense is None and learned is None:
+        # (Where walls are patterned bands, single thin strokes are furniture, dimensions and symbols.)
         # Partitions are often much thinner than outer walls, and the opening above (sized from the dominant
         # stroke) erases them. A second pass with a kernel just above line weight (no wall is thinner than
         # ~5 cm) keeps long straight thin strokes that the first pass did not already explain.
@@ -878,19 +1326,33 @@ def _parse(gray: np.ndarray, meters_per_pixel: float, wall_height: float | None,
     progress(0.4)
 
     pier = thick if opts.pier_split else None
-    h_lines = _merge_lines(_bands(horiz, "h", min_band), soft_ink, T, mpp, warnings, opts.opening_detection, pier)
-    v_lines = _merge_lines(_bands(vert, "v", min_band), soft_ink, T, mpp, warnings, opts.opening_detection, pier)
+    icon_map = prior["icons"] if learned is not None else None
+    h_lines = _merge_lines(_bands(horiz, "h", min_band), soft_ink, T, mpp, warnings, opts.opening_detection, pier, opts.door_styles, icon_map)
+    v_lines = _merge_lines(_bands(vert, "v", min_band), soft_ink, T, mpp, warnings, opts.opening_detection, pier, opts.door_styles, icon_map)
+    if opts.door_styles:
+        h_lines, v_lines = _split_crossings(h_lines, v_lines, T), _split_crossings(v_lines, h_lines, T)
+        line_weight = (soft_ink > 0) & ~(thick > 0)
+        _end_doors(h_lines, v_lines, line_weight, thick, T, mpp)
+        _end_doors(v_lines, h_lines, line_weight.T, thick.T, T, mpp)
     if opts.endpoint_snap:
         _snap(h_lines, v_lines, T)
         _snap(v_lines, h_lines, T)
     lines = [ln for ln in h_lines + v_lines if (ln.a1 - ln.a0) * mpp >= MIN_WALL_M]
-    diagonals = (_diagonal_segments(thick, horiz, vert, lines, T, mpp, 0.8 if opts.clutter_filter else 0.0)
+    if learned is not None:
+        _learned_openings(lines, prior["icons"], T, mpp)
+    arcs = curved_walls.find_arcs(thick, cv2.bitwise_or(horiz, vert), T, mpp) if opts.curved_walls else []
+    if arcs:
+        lines = [ln for ln in lines if not curved_walls.lies_on(arcs, ln, T)]
+    arc_joins = curved_walls.join(arcs, lines, T)
+    arc_ink = curved_walls.draw(arcs, thick.shape, T)
+    diagonals = (_diagonal_segments(thick, cv2.bitwise_or(horiz, arc_ink), vert, lines, T, mpp,
+                                    0.8 if opts.clutter_filter else 0.0)
                  if opts.diagonal_walls else [])
     if opts.clutter_filter:
         lines, diagonals = _prune_clutter(lines, diagonals, T, mpp, (h_img, w_img), warnings)
 
     thick_px = int((thick > 0).sum())
-    explained = cv2.bitwise_or(horiz, vert)
+    explained = cv2.bitwise_or(cv2.bitwise_or(horiz, vert), arc_ink)
     for dg in diagonals:
         cv2.line(explained, tuple(int(round(v)) for v in dg["p0"]), tuple(int(round(v)) for v in dg["p1"]), 255,
                  max(1, int(math.ceil(T))) + 2)
@@ -898,7 +1360,7 @@ def _parse(gray: np.ndarray, meters_per_pixel: float, wall_height: float | None,
     if thick_px and float(((thick > 0) & (covered == 0)).sum()) / thick_px > 0.15:
         warnings.append("A significant part of the thick linework does not form straight walls (curved walls or "
                         "symbols) and was ignored.")
-    if not lines and not diagonals:
+    if not lines and not diagonals and not arcs:
         raise ParseError("No straight horizontal/vertical walls were found. Use a clean, high-contrast, mainly rectilinear floor plan with walls drawn as solid thick lines, and check the calibration distance.")
     progress(0.6)
 
@@ -948,12 +1410,28 @@ def _parse(gray: np.ndarray, meters_per_pixel: float, wall_height: float | None,
             width = min((g1 - g0) * mpp, length_m - offset)
             if width <= 0:
                 continue
+            symbol = ln.meta.get((g0, g1), {})
+            style = symbol.get("style")
             if kind == "door":
                 o_h, o_b = min(DOOR_HEIGHT, height), 0.0
-                notes = ["Empty door-sized gap in a wall line interpreted as a door; height assumed."]
-                swing = door_swing(ln, g0, g1, soft_ink, thick, T)
+                notes = [{"hinged": "Swing arc beside a gap in a wall line read as a hinged door; height assumed.",
+                          "double": "Two swing arcs meeting in a gap read as a double door; height assumed.",
+                          "sliding": "Two overlapping leaves drawn in a gap read as a sliding door; height assumed.",
+                          "folding": "Zig-zag leaves beside a gap read as a folding door; height assumed.",
+                          "passage": "Empty gap in a wall line with no door symbol: an opening without a leaf; height assumed.",
+                          }.get(style, "Empty door-sized gap in a wall line interpreted as a door; height assumed.")]
+                # A leaf line without a full arc is still a hinged door, but only in a gap one leaf could close.
+                narrow = (g1 - g0) * mpp <= SINGLE_LEAF_MAX_M
+                swing = door_swing(ln, g0, g1, soft_ink, thick, T) if style in (None, "hinged") or (style == "passage" and narrow) else None
                 if swing:
                     notes.append(swing)
+                    if style == "passage":
+                        style = "hinged"
+                        notes[0] = "Door leaf beside a gap in a wall line read as a hinged door; height assumed."
+                elif style in ("double", "folding") and symbol.get("side"):
+                    # Same wording as the swing note: +rows is the left normal of a horizontal wall.
+                    left = (symbol["side"] > 0) == (ln.orient == "h")
+                    notes.append(f"Swing: hinge at the near edge (wall start side), opens to the {'left' if left else 'right'} side of the wall.")
                 fo = {"height": "inferred", "bottom": "inferred"}
             else:
                 o_b = min(WINDOW_BOTTOM, height / 3)
@@ -962,9 +1440,12 @@ def _parse(gray: np.ndarray, meters_per_pixel: float, wall_height: float | None,
                 fo = {"height": "inferred", "bottom": "inferred"}
             openings.append({
                 "id": f"{kind}-{len(openings) + 1}", "type": kind, "wallId": wid,
+                **({"style": style} if kind == "door" and style else {}),
                 "offset": round(offset, 4), "width": round(width, 4), "height": o_h, "bottom": o_b,
                 "provenance": prov("inferred", fo, notes,
-                                   _opening_factors(kind, ln, g0, g1, filled, soft_ink, thick, T, mpp)),
+                                   # A door proven by its swing arc is not doubted for a threshold line drawn across it.
+                                   _opening_factors(kind, ln, g0, g1, 0.0 if style in ("hinged", "double", "sliding") else filled,
+                                                    soft_ink, thick, T, mpp, style)),
             })
     for dg in diagonals:
         wid = f"wall-{len(walls) + 1}"
@@ -987,11 +1468,40 @@ def _parse(gray: np.ndarray, meters_per_pixel: float, wall_height: float | None,
                                         f"{dg['coverage']:.0%} of the fitted centerline lies on a solid wall stroke."),
                                 _factor("Junctions", joined[0], joined[1])]),
         })
+    for arc, met in zip(arcs, arc_joins):
+        t_m = wall_thickness if wall_thickness is not None else (T * mpp if 0.03 <= T * mpp <= 1.0 else DEFAULT_WALL_THICKNESS)
+        chords = arc.chords()
+        joined = {0: (0.4, "Neither end meets another wall."), 1: (0.7, "One end meets an adjoining wall."),
+                  2: (1.0, "Both ends meet adjoining walls.")}[met]
+        for n, (p0, p1) in enumerate(chords, 1):
+            walls.append({
+                "id": f"wall-{len(walls) + 1}",
+                "start": [round(p0[0] * mpp, 4), round(p0[1] * mpp, 4)],
+                "end": [round(p1[0] * mpp, 4), round(p1[1] * mpp, 4)],
+                "height": height,
+                "thickness": round(t_m, 4),
+                "provenance": prov("evidence",
+                                   {"height": height_origin, "thickness": "user" if wall_thickness is not None else "inferred"},
+                                   [f"Piece {n} of {len(chords)} of a curved wall: a circular arc of radius {arc.r * mpp:.2f} m "
+                                    f"through {math.degrees(arc.sweep):.0f}°, drawn as straight pieces of at most "
+                                    f"{curved_walls.MAX_CHORD_DEGREES}°.",
+                                    "Openings are not detected on curved walls.",
+                                    f"Height {'supplied by the user' if wall_height is not None else 'assumed from the default'}: {height} m."],
+                                   [_factor("Arc fit", arc.fit, f"{arc.fit:.0%} of the stroke lies on the fitted circle."),
+                                    _factor("Junctions", joined[0], joined[1])]),
+            })
+    if arcs:
+        warnings.append(f"{len(arcs)} curved wall(s) were fitted as circular arcs and drawn as short straight pieces.")
     progress(0.8)
 
     rooms = []
-    extra = [(dg["p0"], dg["p1"]) for dg in diagonals]
-    for j, (poly, outline_px) in enumerate(_rooms(lines, (h_img, w_img), T, mpp, extra), 1):
+    extra = [(dg["p0"], dg["p1"]) for dg in diagonals] + [chord for arc in arcs for chord in arc.chords()]
+    found_rooms = _rooms(lines, (h_img, w_img), T, mpp, extra)
+    if learned is not None:
+        # Rooms the model segments, closed by its walls and the walls traced here alike: door gaps and
+        # broken wall strokes no longer merge a room with its neighbour.
+        found_rooms = _learned_rooms(prior["rooms"], lines, (h_img, w_img), T, mpp, extra) or found_rooms
+    for j, (poly, outline_px) in enumerate(found_rooms, 1):
         rooms.append({
             "id": f"room-{j}", "name": f"Room {j}", "polygon": poly, "height": height,
             "provenance": prov("inferred", {"height": height_origin, "name": "inferred"},
@@ -999,6 +1509,54 @@ def _parse(gray: np.ndarray, meters_per_pixel: float, wall_height: float | None,
                                 "Ceiling inferred from this footprint at the room height; not observed in the drawing."],
                                _room_factors(outline_px, thick, T)),
         })
+    objects = []
+    line_ink = None
+    if (opts.stairs or opts.fixtures) and rooms:
+        # Line-weight ink away from the walls and their openings (glazing and threshold lines are not treads).
+        wall_zone = np.zeros((h_img, w_img), np.uint8)
+        for ln in lines:
+            lo, hi = int(ln.pos - T / 2) - 2, int(math.ceil(ln.pos + T / 2)) + 2
+            a0, a1 = int(ln.a0 - T / 2) - 2, int(math.ceil(ln.a1 + T / 2)) + 2
+            cv2.rectangle(wall_zone, (a0, lo) if ln.orient == "h" else (lo, a0), (a1, hi) if ln.orient == "h" else (hi, a1), 255, -1)
+        line_ink = (soft_ink > 0) & ~(cv2.dilate(thick, np.ones((3, 3), np.uint8)) > 0) & ~(wall_zone > 0)
+    if opts.stairs and line_ink is not None:
+        shapes = [(room, Polygon(room["polygon"])) for room in rooms]
+        for stair in plan_symbols.find_stairs(line_ink, mpp):
+            x, z = stair["x"] * mpp, stair["z"] * mpp
+            owner = next((room for room, shape in shapes if shape.contains(Point(x, z))), None)
+            if owner is None:
+                continue  # treads outside every room are a legend, a section or a dimension ladder
+            u_shaped = stair["kind"] != "straight"
+            notes = [f"{'Two flights side by side' if u_shaped else 'A flight'} of {stair['treads']} tread lines read from the drawing.",
+                     f"Rise assumed equal to the wall height ({height} m); a plan does not show it.",
+                     "Climb direction read from the arrow drawn on the stair." if stair["direction_known"] else
+                     "No arrow was found on the stair; the climb direction is assumed. Turn it in the editor if needed."]
+            objects.append({
+                "id": f"stairs-{len(objects) + 1}", "name": f"Stairs {len(objects) + 1}", "category": "stairs",
+                "componentId": {"straight": "stairs.straight", "u": "stairs.u", "u-right": "stairs.u-right"}[stair["kind"]],
+                "position": [round(x, 4), 0.0, round(z, 4)], "rotationY": round(stair["angle"], 6),
+                "dimensions": [round(stair["width"] * mpp, 4), height, round(stair["run"] * mpp, 4)],
+                "provenance": prov("evidence", {"dimensions": "inferred", **({} if stair["direction_known"] else {"rotationY": "inferred"})}, notes,
+                                   [_factor("Tread lines", min(1.0, stair["treads"] / 8), f"{stair['treads']} evenly spaced lines (a full flight has 8 or more)."),
+                                    _factor("Even spacing", stair["even"], f"Tread spacing varies by {1 - stair['even']:.0%}."),
+                                    _factor("Direction", 1.0 if stair["direction_known"] else 0.5,
+                                            "An arrow shows which way the stair climbs." if stair["direction_known"] else "No arrow found.")]),
+            })
+            if owner.get("type") in (None, "other", "hall"):
+                owner["type"] = "stair" if owner.get("type") != "hall" else "hall"
+                if owner["name"].startswith("Room "):
+                    owner["type"] = "stair"
+    if learned is not None:
+        _learned_room_types(rooms, prior["rooms"], mpp)
+    if opts.fixtures and line_ink is not None:
+        # Symbols stand against walls, so their back edge runs right along the wall face: keep everything
+        # but the solid wall strokes themselves.
+        # Hairlines fade under the blur used for walls: threshold the drawing itself.
+        sharp = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)[1]
+        symbol_ink = (sharp > 0) & ~(cv2.dilate(solid, np.ones((3, 3), np.uint8)) > 0)
+        objects.extend(_fixture_objects(symbol_ink, mpp, rooms, walls, objects, prov))
+        if learned is not None:
+            objects.extend(_fixture_objects(symbol_ink, mpp, rooms, walls, objects, prov, _learned_fixtures(prior["icons"], mpp)))
     if not rooms:
         warnings.append("No enclosed rooms were detected; walls were reconstructed without floors.")
     warnings.extend(completeness_warnings(walls, openings, rooms))
@@ -1007,7 +1565,8 @@ def _parse(gray: np.ndarray, meters_per_pixel: float, wall_height: float | None,
     progress(0.9)
 
     return {
-        "rooms": rooms, "walls": walls, "openings": openings, "objects": [],
+        "rooms": rooms, "walls": walls, "openings": openings, "objects": objects,
+        "model": {"checkpoint": LEARNED_MODEL, "license": LEARNED_LICENSE} if learned is not None else None,
         "warnings": warnings,
         "defaults": {"wallHeight": height, "wallThickness": round(wall_thickness if wall_thickness is not None else (measured_m if 0.03 <= measured_m <= 1.0 else DEFAULT_WALL_THICKNESS), 4)},
     }

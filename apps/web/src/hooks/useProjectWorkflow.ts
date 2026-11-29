@@ -10,8 +10,10 @@ import {
   type Job,
   type ProjectEnvelope,
   type ScaleCalibration,
+  type WallFinder,
+  type WorkerCapabilities,
 } from '../api';
-import { floorsOf, type Floor } from '../assembly';
+import { autoAlign, floorsOf, type Floor } from '../assembly';
 import { DEMO_PROJECT_ID, LAST_PROJECT_KEY } from '../constants';
 import { restorableDraft } from '../draft';
 import { loadLibrary } from '../library';
@@ -54,6 +56,16 @@ export function useProjectWorkflow() {
   }
   const [height, setHeight] = useState(''),
     [thickness, setThickness] = useState('');
+  const [wallFinder, setWallFinder] = useState<WallFinder>('auto');
+  const [planModel, setPlanModel] = useState<WorkerCapabilities | null>(null);
+  useEffect(() => {
+    // Readiness of the optional learned wall finder, shown beside its setting.
+    if (!api.mock)
+      void api
+        .planModelCapabilities()
+        .then(setPlanModel)
+        .catch(() => setPlanModel(null));
+  }, []);
   const [job, setJob] = useState<Job | null>(null),
     [working, setWorking] = useState(false);
   const [projectId, setProjectId] = useState(() => localStorage.getItem(LAST_PROJECT_KEY) ?? '');
@@ -187,9 +199,7 @@ export function useProjectWorkflow() {
       selectedId: scene.objects.find((o) => o.assetUrl)?.id ?? null,
     });
     setNotice(
-      scene.source.capture?.representation === 'layout'
-        ? 'Editable demo layout loaded. Select walls, doors, windows or furniture to edit them.'
-        : 'Capture loaded in the editor. Transform the scan, measure surfaces, and add furniture or walls. The scan is not segmented into individual objects.',
+      'Capture loaded in the editor as a scan: no room outline could be found. Transform the scan, measure surfaces, and add walls or furniture.',
     );
   }
   useEffect(() => {
@@ -221,6 +231,7 @@ export function useProjectWorkflow() {
     setScaleError('');
     setHeight(floor.settings.wallHeight == null ? '' : String(floor.settings.wallHeight));
     setThickness(floor.settings.wallThickness == null ? '' : String(floor.settings.wallThickness));
+    setWallFinder(floor.settings.wallFinder ?? 'auto');
     setShowBlueprint(!scene);
     setJob(state.jobs[id] ?? null);
     // Remember what was loaded so the settings sync below ignores it (it is not a user edit).
@@ -236,6 +247,7 @@ export function useProjectWorkflow() {
       ),
       height: floor.settings.wallHeight == null ? '' : String(floor.settings.wallHeight),
       thickness: floor.settings.wallThickness == null ? '' : String(floor.settings.wallThickness),
+      wallFinder: floor.settings.wallFinder ?? 'auto',
     });
     // Floor controls reset only when the active floor or grouped project changes, never on edits.
   }, [activeProjectId, assemblyId]);
@@ -311,6 +323,7 @@ export function useProjectWorkflow() {
           : null,
       wallHeight: height === '' ? null : Number(height),
       wallThickness: thickness === '' ? null : Number(thickness),
+      wallFinder,
     };
   }
   useEffect(() => {
@@ -319,7 +332,8 @@ export function useProjectWorkflow() {
     const floor = floorsOf(s.assembly).find((f) => f.projectId === s.activeProjectId);
     if (!floor) return;
     if (
-      floorControls.current === JSON.stringify({ scaleMode, points, distance, height, thickness })
+      floorControls.current ===
+      JSON.stringify({ scaleMode, points, distance, height, thickness, wallFinder })
     )
       return;
     floorControls.current = null;
@@ -338,6 +352,7 @@ export function useProjectWorkflow() {
       calibration: floor.settings.calibration ?? null,
       wallHeight: floor.settings.wallHeight ?? null,
       wallThickness: floor.settings.wallThickness ?? null,
+      wallFinder: floor.settings.wallFinder ?? 'auto',
     };
     if (JSON.stringify(current) !== JSON.stringify(updated.settings))
       s.updateAssembly((a) => {
@@ -345,8 +360,32 @@ export function useProjectWorkflow() {
       });
     // Only user changes to calibration fields should update the active floor request.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scaleMode, points, distance, height, thickness]);
-  async function reconstructGroup(ids?: string[]) {
+  }, [scaleMode, points, distance, height, thickness, wallFinder]);
+  /** Line up floors still at their default placement with the floor below; manual offsets are kept. */
+  function alignNewFloors() {
+    const s = useEditor.getState();
+    if (!s.assembly || s.busy) return;
+    const fresh = new Set(
+      floorsOf(s.assembly)
+        .filter((f) => f.offset[0] === 0 && f.offset[1] === 0)
+        .map((f) => f.id),
+    );
+    const moves = autoAlign(s.assembly, editorScenes(s)).filter(
+      (r) => fresh.has(r.floorId) && Math.hypot(...r.offset) > 0.05,
+    );
+    if (!moves.length) return;
+    s.updateAssembly((a) => {
+      for (const move of moves)
+        floorsOf(a).find((f) => f.id === move.floorId)!.offset = move.offset;
+    });
+    setNotice(
+      `${moves.length} floor(s) lined up with the floor below by their outlines and stair cores. Check the assembled view, then save.`,
+    );
+  }
+  async function reconstructGroup(
+    ids?: string[],
+    overrides: Record<string, Floor['settings']> = {},
+  ) {
     const current = useEditor.getState();
     if (!current.assembly || current.busy) return;
     const targets =
@@ -368,6 +407,15 @@ export function useProjectWorkflow() {
     const next = structuredClone(current.assembly);
     const active = floorsOf(next).find((f) => f.projectId === current.activeProjectId);
     if (active && (!ids || ids.includes(active.projectId))) updateFloorSettings(active);
+    // Settings chosen from the panel (a scale borrowed from another floor) win over the form.
+    for (const floor of floorsOf(next))
+      if (overrides[floor.projectId]) floor.settings = structuredClone(overrides[floor.projectId]);
+    const forActive = active && overrides[active.projectId]?.calibration;
+    if (forActive) {
+      setScaleMode('manual');
+      setPoints([forActive.pointA, forActive.pointB]);
+      setDistance(String(fromMeters(forActive.distanceMeters, useEditor.getState().lengthUnit)));
+    }
     await guarded(async () => {
       const saved = await api.saveAssembly(next);
       useEditor.setState({ assembly: saved.assembly, assemblyDirty: false });
@@ -395,6 +443,7 @@ export function useProjectWorkflow() {
         result.submittedJobs.map((j) => j.projectId),
       );
     });
+    alignNewFloors();
   }
   let scale: number | null = null;
   try {
@@ -438,6 +487,7 @@ export function useProjectWorkflow() {
               : {}),
             ...(height === '' ? {} : { wallHeight: Number(height) }),
             wallThickness: thickness === '' ? null : Number(thickness),
+            wallFinder,
           })
         ).job;
       } catch (e) {
@@ -536,6 +586,9 @@ export function useProjectWorkflow() {
     setHeight,
     thickness,
     setThickness,
+    wallFinder,
+    setWallFinder,
+    planModel,
     scale,
     job,
     setJob,

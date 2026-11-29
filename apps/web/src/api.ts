@@ -23,7 +23,8 @@ export type AssemblySubmission = AssemblyEnvelope & {
 export type CaptureKind = 'video' | 'photo-set';
 export type CaptureEnvelope = {
   project: ProjectEnvelope['project'];
-  image: null;
+  /** The floor plan drawn from the capture, once it has been opened as an editable layout. */
+  image: ProjectEnvelope['image'] | null;
   source: { kind: CaptureKind };
   captureJobId: string | null;
   meshJobId?: string | null;
@@ -80,10 +81,13 @@ export type MeshResult = {
 };
 export type WorkerCapabilities = { ready: boolean; code: string; message: string; device?: string };
 export type ScaleCalibration = Scene['source']['calibration'];
+export type WallFinder = 'auto' | 'rules' | 'learned';
 export type ReconstructionRequest = {
   calibration?: { pointA: V2; pointB: V2; distanceMeters: number };
   wallHeight?: number;
   wallThickness?: number | null;
+  /** The learned plan model is optional (non-commercial weights); auto uses it only where it helps. */
+  wallFinder?: WallFinder;
 };
 export type ApiErrorBody = { code: string; message: string; details: unknown };
 export type Job = {
@@ -137,11 +141,15 @@ export interface RoomshiftApi {
   getCaptureInput(id: string): Promise<CaptureInput>;
   prepareCapture(id: string): Promise<{ job: Job }>;
   reconstructionCapabilities(): Promise<WorkerCapabilities>;
+  /** Whether the optional learned wall finder can run on this machine. */
+  planModelCapabilities(): Promise<WorkerCapabilities>;
   reconstructMesh(id: string, maxViews?: number): Promise<{ job: Job }>;
   getMesh(id: string): Promise<MeshResult>;
   calibrateMesh(id: string, input: MeshCalibrationRequest): Promise<MeshResult>;
   openCaptureScene(id: string): Promise<Scene>;
   getProject(id: string): Promise<ProjectEnvelope>;
+  /** A copy of a blueprint project, its scene and edits: a repeated floor. */
+  duplicateProject(id: string, name?: string): Promise<ProjectEnvelope>;
   createAssembly(input: AssemblyInput): Promise<AssemblyEnvelope>;
   getAssembly(id: string, signal?: AbortSignal): Promise<AssemblyEnvelope>;
   saveAssembly(assembly: Assembly): Promise<AssemblyEnvelope>;
@@ -265,6 +273,13 @@ export class HttpApi implements RoomshiftApi {
     if (value.image === null) throw new Error('Open this capture in Mode 2: Photos & video.');
     return value as ProjectEnvelope;
   }
+  async duplicateProject(id: string, name?: string) {
+    return this.request<ProjectEnvelope>(`/api/projects/${encodeURIComponent(id)}/duplicate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(name ? { name } : {}),
+    });
+  }
   async listProjects() {
     const result = await this.request<{ projects: (ProjectEnvelope | CaptureEnvelope)[] }>(
       '/api/projects',
@@ -285,7 +300,9 @@ export class HttpApi implements RoomshiftApi {
     const result = await this.request<{ projects: (ProjectEnvelope | CaptureEnvelope)[] }>(
       '/api/projects',
     );
-    return result.projects.filter((p): p is CaptureEnvelope => p.image === null);
+    return result.projects.filter(
+      (p): p is CaptureEnvelope => 'source' in p && (p.source.kind as string) !== 'blueprint',
+    );
   }
   getCapture(id: string) {
     return this.request<CaptureEnvelope>(`/api/projects/${encodeURIComponent(id)}`);
@@ -297,6 +314,9 @@ export class HttpApi implements RoomshiftApi {
     return this.request<{ job: Job }>(`/api/projects/${encodeURIComponent(id)}/prepare`, {
       method: 'POST',
     });
+  }
+  planModelCapabilities() {
+    return this.request<WorkerCapabilities>('/api/plan-model/capabilities');
   }
   reconstructionCapabilities() {
     return this.request<WorkerCapabilities>('/api/reconstruction/capabilities', undefined, 40_000);
@@ -506,6 +526,9 @@ export class MockApi implements RoomshiftApi {
   async prepareCapture(_id: string): Promise<{ job: Job }> {
     throw new Error('No captures in mock mode.');
   }
+  async planModelCapabilities(): Promise<WorkerCapabilities> {
+    return { ready: false, code: 'MOCK', message: 'The learned wall finder needs the local API.' };
+  }
   async reconstructionCapabilities(): Promise<WorkerCapabilities> {
     return {
       ready: false,
@@ -524,6 +547,34 @@ export class MockApi implements RoomshiftApi {
   }
   async openCaptureScene(_id: string): Promise<Scene> {
     throw new Error('Capture editing requires the local API.');
+  }
+  async duplicateProject(id: string, name?: string): Promise<ProjectEnvelope> {
+    const original = await this.getProject(id);
+    const copy = 'p_' + crypto.randomUUID().replaceAll('-', '').slice(0, 12);
+    const envelope: ProjectEnvelope = {
+      ...original,
+      project: {
+        ...original.project,
+        id: copy,
+        name: name?.trim() || `${original.project.name} (copy)`,
+        createdAt: new Date().toISOString(),
+      },
+      image: original.image && { ...original.image, url: `/api/projects/${copy}/blueprint` },
+    };
+    const scene = original.project.hasScene ? await this.getScene(id) : null;
+    this.refreshGrouped();
+    this.grouped.projects[copy] = envelope;
+    if (scene) {
+      this.grouped.scenes[copy] = sceneSchema.parse({
+        ...scene,
+        id: copy,
+        revision: 0,
+        source: { ...scene.source, imageUrl: `/api/projects/${copy}/blueprint` },
+      });
+      this.grouped.sources[copy] = structuredClone(this.grouped.scenes[copy]);
+    }
+    this.persistGrouped();
+    return structuredClone(envelope);
   }
   async getProject(id: string): Promise<ProjectEnvelope> {
     this.project(id);

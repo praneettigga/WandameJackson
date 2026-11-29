@@ -79,13 +79,19 @@ def _annotate_sheet(img, px, ox, oz, W, D, t, axes_x):
 
 def generate(seed: int, mpp: float = 0.02, margin_m: float = 1.0, clutter: bool = True,
              style: str = "solid", chamfer: bool = False, annotated: bool = False,
-             partition: float | None = None) -> Plan:
+             partition: float | None = None, symbols: bool = False, curved: bool = False,
+             furnished: bool = False) -> Plan:
     """style: 'solid' (filled wall strokes), 'outline' (double-line walls) or 'hatched' (architectural
     poché: light diagonal hatching between a heavy line and a light line).
     chamfer: cut the top-left outer corner with a 45° diagonal wall.
     annotated: a drawing sheet like a real architectural plan: bold title, axis lines with bubbles,
     two rows of dimension lines and a border frame.
-    partition: interior walls this thick (m) instead of the outer wall thickness (mixed thickness)."""
+    partition: interior walls this thick (m) instead of the outer wall thickness (mixed thickness).
+    symbols: doors of every kind the parser reads (hinged over a threshold line, double, sliding, folding, open
+    passage) and a staircase with its arrow; `meta["objects"]` holds the stairs' footprint and climb direction.
+    curved: the right outer wall bows outwards as a circular bay; the truth is its chords of at most 10 degrees.
+    furnished: each room gets a use (bath, kitchen, bedroom, living) and the furniture and fixture symbols that
+    go with it, against its walls; `meta["objects"]` holds their footprints and `meta["room_types"]` the uses."""
     rng = random.Random(seed)
     W, D = round(rng.uniform(6, 12), 1), round(rng.uniform(5, 9), 1)
     t = round(rng.uniform(0.15, 0.25), 2)
@@ -98,7 +104,25 @@ def generate(seed: int, mpp: float = 0.02, margin_m: float = 1.0, clutter: bool 
     outer = [((ox + c, oz), (ox + W, oz)), ((ox + W, oz), (ox + W, oz + D)),
              ((ox + W, oz + D), (ox, oz + D)), ((ox, oz + D), (ox, oz + c))]
     diagonal = [((ox, oz + c), (ox + c, oz))] if chamfer else []
-    segments = outer + diagonal + parts
+    arc: list[tuple[float, float]] = []
+    if curved:
+        # A bay bulging out of the right wall by `bulge`, through both of its corners.
+        bulge, half = round(min(1.5, D / 3), 2), D / 2
+        radius = (half ** 2 + bulge ** 2) / (2 * bulge)
+        centre = (ox + W + bulge - radius, oz + half)
+        sweep = math.asin(half / radius)
+        steps = max(2, math.ceil(math.degrees(2 * sweep) / 10))
+        arc = [(centre[0] + radius * math.cos(a), centre[1] + radius * math.sin(a))
+               for a in np.linspace(-sweep, sweep, steps + 1)]
+        arc[0], arc[-1] = (ox + W, oz), (ox + W, oz + D)
+
+        def bay_x(z):
+            return centre[0] + math.sqrt(max(0.0, radius ** 2 - (z - centre[1]) ** 2))
+        # Partitions running to the right wall now run on to the bay.
+        parts = [((a[0], a[1]), (bay_x(b[1]), b[1])) if b[0] == ox + W and a[1] == b[1] else
+                 ((bay_x(a[1]), a[1]), (b[0], b[1])) if a[0] == ox + W and a[1] == b[1] else (a, b) for a, b in parts]
+        outer = [seg for seg in outer if seg != ((ox + W, oz), (ox + W, oz + D))]
+    segments = outer + diagonal + parts + list(zip(arc[:-1], arc[1:]))
 
     # Openings: one door per partition, an entrance door and 1-3 windows on the outer walls.
     openings: list[dict] = []
@@ -119,14 +143,20 @@ def generate(seed: int, mpp: float = 0.02, margin_m: float = 1.0, clutter: bool 
                     openings.append({"type": kind, "centre": centre, "width": width, "seg": seg})
                     return
 
+    door_widths = {"hinged": (0.8, 0.95), "threshold": (0.8, 0.95), "double": (1.3, 1.7), "sliding": (1.4, 2.0),
+                   "folding": (1.0, 1.6), "passage": (0.9, 2.2)}
     for seg in parts:
-        place(seg, "door", round(rng.uniform(0.8, 0.95), 2))
+        kind = rng.choice(list(door_widths)) if symbols else "hinged"
+        before = len(openings)
+        place(seg, "door", round(rng.uniform(*door_widths[kind]), 2))
+        if len(openings) > before:
+            openings[-1]["drawn"] = kind
     place(rng.choice(outer), "door", round(rng.uniform(0.9, 1.0), 2))
     for _ in range(rng.randint(1, 3)):
         place(rng.choice(outer), "window", round(rng.uniform(1.0, 1.8), 1))
 
     px = lambda m: int(round(m / mpp))  # noqa: E731
-    img = np.full((px(D + 2 * margin_m), px(W + 2 * margin_m)), 255, np.uint8)
+    img = np.full((px(D + 2 * margin_m), px(W + 2 * margin_m + (1.6 if curved else 0))), 255, np.uint8)
     tp = max(2, px(t))
     thick_of = lambda seg: tp_ if seg in parts else t  # noqa: E731
     # Walls are drawn into a mask first so outline style can trace their boundary.
@@ -141,6 +171,9 @@ def generate(seed: int, mpp: float = 0.02, margin_m: float = 1.0, clutter: bool 
             cv2.rectangle(mask, (px(min(ax, bx) - th / 2), px(az - th / 2)), (px(max(ax, bx) + th / 2) - 1, px(az + th / 2) - 1), 255, -1)
     for (ax, az), (bx, bz) in diagonal:
         cv2.line(mask, (px(ax), px(az)), (px(bx), px(bz)), 255, tp)
+    if arc:
+        cv2.polylines(mask, [np.array([[px(centre[0] + radius * math.cos(a)), px(centre[1] + radius * math.sin(a))]
+                                       for a in np.linspace(-sweep, sweep, 90)], np.int32)], False, 255, tp)
     for o in openings:
         (ax, az), (bx, bz) = o["seg"]
         cx, cz = o["centre"]
@@ -172,8 +205,35 @@ def generate(seed: int, mpp: float = 0.02, margin_m: float = 1.0, clutter: bool 
                     cv2.line(img, (px(cx - h), px(cz + f * th)), (px(cx + h), px(cz + f * th)), 0, 1)
                 else:
                     cv2.line(img, (px(cx + f * th), px(cz - h)), (px(cx + f * th), px(cz + h)), 0, 1)
+        elif o.get("drawn", "hinged") not in ("hinged", "threshold"):
+            side = rng.choice([-1, 1])
+            w, r = o["width"], px(o["width"] / 2)
+            # Points are (along the wall, across it) in metres from the gap's centre; `at` maps them to pixels.
+            at = (lambda a, c: (px(cx + a), px(cz + c))) if horizontal else (lambda a, c: (px(cx + c), px(cz + a)))
+            o["style"] = o["drawn"]
+            if o["drawn"] == "double":
+                for end in (-1, 1):
+                    hinge = at(end * h, side * th / 2)
+                    cv2.line(img, hinge, at(end * h, side * (th / 2 + w / 2)), 0, 1)
+                    # Quarter circle from the leaf tip round to the middle of the gap.
+                    start = {(-1, 1): 0, (1, 1): 90, (1, -1): 180, (-1, -1): 270}[(end, side)] if horizontal else \
+                            {(-1, 1): 0, (-1, -1): 90, (1, -1): 180, (1, 1): 270}[(end, side)]
+                    cv2.ellipse(img, hinge, (r, r), 0, start, start + 90, 0, 1)
+            elif o["drawn"] == "sliding":
+                cv2.line(img, at(-h, -0.2 * th), at(0.1 * w, -0.2 * th), 0, 1)
+                cv2.line(img, at(-0.1 * w, 0.2 * th), at(h, 0.2 * th), 0, 1)
+            elif o["drawn"] == "folding":
+                zigzag = [at(-h + i * w / 4, side * (th / 2 + (0.25 * w if i % 2 else 0))) for i in range(5)]
+                cv2.polylines(img, [np.array(zigzag, np.int32)], False, 0, 1)
         else:
             # Door leaf and quarter swing arc on one side of the wall.
+            o["style"] = "hinged"
+            if o.get("drawn") == "threshold":
+                for f in (-0.5, 0.5):  # the sill drawn across the gap, which alone would read as glazing
+                    if horizontal:
+                        cv2.line(img, (px(cx - h), px(cz + f * th)), (px(cx + h), px(cz + f * th)), 0, 1)
+                    else:
+                        cv2.line(img, (px(cx + f * th), px(cz - h)), (px(cx + f * th), px(cz + h)), 0, 1)
             side = rng.choice([-1, 1])
             # Ground truth: the arc's world side (+1 = towards +z for horizontal walls, +x for vertical);
             # the hinge is always at the jamb with the smaller coordinate.
@@ -188,6 +248,73 @@ def generate(seed: int, mpp: float = 0.02, margin_m: float = 1.0, clutter: bool 
                 tip = (hinge[0] + side * px(o["width"]), hinge[1])
                 cv2.line(img, hinge, tip, 0, 1)
                 cv2.ellipse(img, hinge, (px(o["width"]), px(o["width"])), 0, 0 if side > 0 else 90, 90 if side > 0 else 180, 0, 1)
+    objects = []
+    if symbols:
+        # A staircase in the biggest room, in the corner farthest from that room's doors.
+        x0, z0, x1, z1 = max(leaves, key=lambda r: (r[2] - r[0]) * (r[3] - r[1]))
+        width, treads = round(rng.uniform(0.9, 1.2), 2), rng.randint(7, 10)
+        run, along_z = treads * 0.27, rng.random() < 0.5
+        sx, sz = (width, run) if along_z else (run, width)
+        gap = t / 2 + 0.35
+        nearby = [o["centre"] for o in openings if o["type"] == "door"]
+        spots = [(cx_, cz_) for cx_ in (x0 + gap + sx / 2, x1 - gap - sx / 2) for cz_ in (z0 + gap + sz / 2, z1 - gap - sz / 2)]
+        spot = max(spots, key=lambda c: min((math.dist(c, d) for d in nearby), default=9.0))
+        clear = min((math.dist(spot, d) for d in nearby), default=9.0)
+        if x1 - x0 >= sx + 1.6 and z1 - z0 >= sz + 1.6 and clear > math.hypot(sx, sz) / 2 + 1.2:
+            a, b = (spot[0] - sx / 2, spot[1] - sz / 2), (spot[0] + sx / 2, spot[1] + sz / 2)
+            cv2.rectangle(img, (px(a[0]), px(a[1])), (px(b[0]), px(b[1])), 0, 1)
+            for i in range(1, treads):
+                if along_z:
+                    cv2.line(img, (px(a[0]), px(a[1] + i * 0.27)), (px(b[0]), px(a[1] + i * 0.27)), 0, 1)
+                else:
+                    cv2.line(img, (px(a[0] + i * 0.27), px(a[1])), (px(a[0] + i * 0.27), px(b[1])), 0, 1)
+            up = rng.choice([-1, 1])
+            tail, tip = (0.15, run - 0.2) if up > 0 else (run - 0.15, 0.2)
+            if along_z:
+                cv2.arrowedLine(img, (px(spot[0]), px(a[1] + tail)), (px(spot[0]), px(a[1] + tip)), 0, 1, tipLength=0.1)
+            else:
+                cv2.arrowedLine(img, (px(a[0] + tail), px(spot[1])), (px(a[0] + tip), px(spot[1])), 0, 1, tipLength=0.1)
+            objects.append({"category": "stairs", "up": [0, up] if along_z else [up, 0],
+                            "polygon": [[a[0], a[1]], [b[0], a[1]], [b[0], b[1]], [a[0], b[1]]]})
+    room_types = []
+    if furnished:
+        from .furniture_symbols import ROOM_SETS, SIZES, draw
+        uses = ["bath", "kitchen", "bedroom", "living"]
+        rng.shuffle(uses)
+        gap = t / 2 + 0.06
+        doors = [o["centre"] for o in openings if o["type"] == "door"]
+        for n, (x0, z0, x1, z1) in enumerate(leaves):
+            use = uses[n % len(uses)]
+            room_types.append(([[x0, z0], [x1, z0], [x1, z1], [x0, z1]], use))
+            placed: list[list[list[float]]] = []
+            # Walls of the room as (start corner, direction along it, direction into the room), clockwise.
+            sides = [((x0 + gap, z0 + gap), (1, 0), (0, 1)), ((x1 - gap, z0 + gap), (0, 1), (-1, 0)),
+                     ((x1 - gap, z1 - gap), (-1, 0), (0, -1)), ((x0 + gap, z1 - gap), (0, -1), (1, 0))]
+            for kind in ROOM_SETS[use]:
+                w, d = SIZES[kind]
+                for _ in range(12):
+                    start, along, inward = sides[rng.randrange(4)]
+                    span = (x1 - x0 if along[0] else z1 - z0) - 2 * gap
+                    if span < w + 0.2:
+                        continue
+                    offset = rng.uniform(0.1, span - w - 0.1)
+                    origin = (start[0] + along[0] * offset, start[1] + along[1] * offset)
+                    # A table stands 0.6 m out from the wall with chairs on both long sides; the rest against it.
+                    near, far = (0.1, 0.6 + d + 0.6) if kind == "table" else (0.0, d + 0.5)
+                    corners = [(origin[0] + along[0] * x + inward[0] * z, origin[1] + along[1] * x + inward[1] * z)
+                               for x, z in ((-0.1, near), (w + 0.1, near), (w + 0.1, far), (-0.1, far))]
+                    xs, zs = zip(*corners)
+                    box = (min(xs), min(zs), max(xs), max(zs))
+                    clear_doors = all(not (box[0] - 1.0 < cx < box[2] + 1.0 and box[1] - 1.0 < cz < box[3] + 1.0) for cx, cz in doors)
+                    clear = all(box[2] < q[0] or box[0] > q[2] or box[3] < q[1] or box[1] > q[3] for q in placed)
+                    inside = box[0] > x0 and box[2] < x1 and box[1] > z0 and box[3] < z1
+                    if clear and clear_doors and inside:
+                        if kind == "table":  # a table stands free of the wall, with chairs on both long sides
+                            origin = (origin[0] + inward[0] * 0.6, origin[1] + inward[1] * 0.6)
+                        footprint = draw(img, kind, origin, along, inward, px)
+                        objects.append({"category": kind, "polygon": footprint})
+                        placed.append(box)
+                        break
     if clutter:
         for i, (x0, z0, x1, z1) in enumerate(leaves):
             cv2.putText(img, f"ROOM {i + 1}", (px((x0 + x1) / 2) - 30, px((z0 + z1) / 2)), cv2.FONT_HERSHEY_SIMPLEX, 0.4, 0, 1)
@@ -202,11 +329,21 @@ def generate(seed: int, mpp: float = 0.02, margin_m: float = 1.0, clutter: bool 
     walls = [{"start": list(a), "end": list(b), "thickness": thick_of((a, b))} for a, b in segments]
     rooms = [([[x0 + c, z0], [x1, z0], [x1, z1], [x0, z1], [x0, z0 + c]] if c and (x0, z0) == (ox, oz)
               else [[x0, z0], [x1, z0], [x1, z1], [x0, z1]]) for x0, z0, x1, z1 in leaves]
+    if arc:
+        # Rooms against the bay take in the part of it between their walls.
+        for room, (x0, z0, x1, z1) in zip(rooms, leaves):
+            if x1 == ox + W:
+                inner = [[x, z] for x, z in arc if z0 + 1e-6 < z < z1 - 1e-6]
+                room[1:3] = [[bay_x(z0), z0], *inner, [bay_x(z1), z1]]
     ops = [{"type": o["type"], "centre": o["centre"], "width": o["width"],
-            **({"swing_side": o["swing_side"], "horizontal": o["seg"][0][1] == o["seg"][1][1]} if o["type"] == "door" else {})}
+            **({"style": o["style"]} if symbols and o["type"] == "door" else {}),
+            **({"swing_side": o["swing_side"], "horizontal": o["seg"][0][1] == o["seg"][1][1]}
+               if o["type"] == "door" and "swing_side" in o else {})}
            for o in openings]
     return Plan(img, mpp, walls, ops, rooms, {"seed": seed, "size": [W, D], "thickness": t,
-                                              "style": style, "chamfer": c})
+                                              "style": style, "chamfer": c,
+                                              **({"objects": objects} if symbols or furnished else {}),
+                                              **({"room_types": room_types} if furnished else {})})
 
 
 # ---- augmentations (GT stays exact) ---------------------------------------------------------
@@ -218,7 +355,15 @@ def _map_points(plan: Plan, M: np.ndarray, new_mpp: float) -> Plan:
     walls = [{**w, "start": f(w["start"]), "end": f(w["end"])} for w in plan.walls]
     ops = [{**o, "centre": f(o["centre"])} for o in plan.openings]
     rooms = [[f(p) for p in r] for r in plan.rooms]
-    return Plan(plan.image, new_mpp, walls, ops, rooms, dict(plan.meta))
+    meta = dict(plan.meta)
+    if "objects" in meta:
+        (ox, oz), (ux, uz) = f([0, 0]), f([plan.mpp, 0])
+        turn = math.atan2(uz - oz, ux - ox)  # how far the plan was turned, to turn stair directions with it
+        meta["objects"] = [{**o, "polygon": [f(p) for p in o["polygon"]],
+                            **({"up": [o["up"][0] * math.cos(turn) - o["up"][1] * math.sin(turn),
+                                       o["up"][0] * math.sin(turn) + o["up"][1] * math.cos(turn)]} if "up" in o else {})}
+                           for o in meta["objects"]]
+    return Plan(plan.image, new_mpp, walls, ops, rooms, meta)
 
 
 def skew(plan: Plan, degrees: float) -> Plan:
@@ -339,4 +484,10 @@ STYLES = {
     "annotated": {"annotated": True},
     # A realistic architectural sheet: hatched walls, thinner partitions, title, axes, dimensions, frame.
     "sheet": {"style": "hatched", "partition": 0.1, "annotated": True},
+    # Every kind of door symbol the parser reads.
+    "symbols": {"symbols": True},
+    # A curved bay window wall.
+    "curved": {"curved": True},
+    # Rooms with uses and the furniture and fixture symbols that go with them.
+    "furnished": {"furnished": True},
 }
